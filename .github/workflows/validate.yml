@@ -1,0 +1,160 @@
+name: Validate dotnet/runtime#139532 on Linux and macOS
+
+on:
+  push:
+    branches: [validate/console-unix-lock-139532]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PR_HEAD: 658b7c1e7570a1abc7baa7bc93845846fb26893b
+  MERGE_BASE: 4c68a6547eab52e6ee086e0ea519ca099872449b
+  TEST_METHOD: SetOut.SetOutForwardingToPreviousOut_ConcurrentOutputDoesNotDeadlock
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+jobs:
+  shipped-runtime-repro:
+    name: Shipped .NET 10 repro (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build repro
+        run: dotnet build repro/repro.csproj -c Release
+
+      - name: Run repro (expect deadlock on the unfixed runtime)
+        timeout-minutes: 5
+        run: |
+          set +e
+          status=0
+          for mode in writeline resetcolor; do
+            dotnet repro/bin/Release/net10.0/repro.dll "$mode" "$RUNNER_TEMP/$mode.txt"
+            rc=$?
+            cat "$RUNNER_TEMP/$mode.txt"
+            echo "mode=$mode exit=$rc (42 = deadlocked, 0 = completed)"
+            if [ "$rc" -ne 42 ]; then
+              echo "::error::Expected the $mode repro to deadlock on the shipped runtime, but exit code was $rc."
+              status=1
+            fi
+          done
+          exit $status
+
+  pr-build:
+    name: PR build, tests with and without fix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    steps:
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Show disk space (macOS)
+        if: runner.os == 'macOS'
+        run: df -h /
+
+      - name: Check out dotnet/runtime PR head
+        uses: actions/checkout@v4
+        with:
+          repository: dotnet/runtime
+          ref: ${{ env.PR_HEAD }}
+          fetch-depth: 2
+
+      - name: Verify commits
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(git rev-parse HEAD~1)" = "$MERGE_BASE"
+          git --no-pager log --oneline -2
+          git --no-pager diff --stat HEAD~1 HEAD
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo ./eng/common/native/install-dependencies.sh
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: ./eng/common/native/install-dependencies.sh
+
+      - name: Build clr+libs (baseline)
+        run: ./build.sh clr+libs -rc release
+
+      - name: Run System.Console tests WITH the fix
+        run: |
+          set +e
+          ./dotnet.sh build src/libraries/System.Console/tests/System.Console.Tests.csproj /t:test
+          echo "with-fix exit=$?"
+          results=$(find artifacts/bin/System.Console.Tests -name testResults.xml | head -1)
+          mkdir -p "$RUNNER_TEMP/results"
+          cp "$results" "$RUNNER_TEMP/results/with-fix.testResults.xml"
+          grep -o '<assembly [^>]*' "$results" | grep -o 'total="[0-9]*" passed="[0-9]*" failed="[0-9]*" skipped="[0-9]*"'
+          grep 'SetOutForwardingToPreviousOut' "$results" | grep -o 'name="[^"]*"\|result="[^"]*"'
+
+      - name: Revert System.Console/src to the merge base and rebuild
+        run: |
+          dll=$(find artifacts/bin/testhost -name System.Console.dll | head -1)
+          echo "testhost System.Console.dll: $dll"
+          before=$(shasum -a 256 "$dll" | cut -d' ' -f1)
+          git checkout "$MERGE_BASE" -- src/libraries/System.Console/src
+          git --no-pager diff --stat HEAD
+          ./dotnet.sh build src/libraries/System.Console/src/System.Console.csproj
+          after=$(shasum -a 256 "$dll" | cut -d' ' -f1)
+          echo "sha256 before=$before after=$after"
+          test "$before" != "$after"
+          grep -c 'lock (Console.Out)' src/libraries/System.Console/src/System/ConsolePal.Unix.cs
+
+      - name: Run new tests WITHOUT the fix
+        timeout-minutes: 30
+        run: |
+          set +e
+          results=$(find artifacts/bin/System.Console.Tests -name testResults.xml | head -1)
+          rm -f "$results"
+          ./dotnet.sh build src/libraries/System.Console/tests/System.Console.Tests.csproj /t:test /p:XUnitOptions="-method $TEST_METHOD"
+          echo "without-fix exit=$?"
+          cp "$results" "$RUNNER_TEMP/results/without-fix.testResults.xml"
+          grep -o '<assembly [^>]*' "$results" | grep -o 'total="[0-9]*" passed="[0-9]*" failed="[0-9]*" skipped="[0-9]*"'
+          grep 'SetOutForwardingToPreviousOut' "$results" | grep -o 'name="[^"]*"\|result="[^"]*"'
+          grep -A3 '<message>' "$results" | head -20
+
+      - name: Assert expected outcomes
+        run: |
+          with="$RUNNER_TEMP/results/with-fix.testResults.xml"
+          without="$RUNNER_TEMP/results/without-fix.testResults.xml"
+          status=0
+          if ! grep -q 'failed="0"' <(grep -o '<assembly [^>]*' "$with"); then echo "::error::System.Console tests failed with the fix."; status=1; fi
+          if [ "$(grep 'SetOutForwardingToPreviousOut' "$with" | grep -c 'result="Pass"')" -ne 2 ]; then echo "::error::New tests did not both pass with the fix."; status=1; fi
+          if [ "$(grep 'SetOutForwardingToPreviousOut' "$without" | grep -c 'result="Fail"')" -ne 2 ]; then echo "::error::New tests did not both fail without the fix."; status=1; fi
+          [ $status -eq 0 ] && echo "With fix: full suite passed and both new tests passed. Without fix: both new tests failed."
+          exit $status
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.os }}
+          path: artifacts/log
+          if-no-files-found: ignore
